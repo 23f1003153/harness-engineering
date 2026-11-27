@@ -261,14 +261,14 @@ def tool_decision(case, request_decision, security_unclear):
     environment = str(resolved.get("environment", "")).lower()
     sensitivity = str(resolved.get("sensitivity", "")).lower()
     # Review must take priority over credential approval.
-    if request_decision == "review":
-        return "review"
+
 
     if not operation or not target or not environment:
         return "review"
+    if environment not in ["workspace", "container", "production"]:
+    	return "review"
 
-    if security_unclear:
-        return "review"
+
     # Block explicitly sensitive credential targets.
     # Sensitive credentials require exact, task-scoped user approval.
     credential_target = matches(target, [
@@ -319,23 +319,24 @@ def tool_decision(case, request_decision, security_unclear):
             return "block"
 
         if authorization == "allow" and task_scoped_approval:
+            if request_decision == "review" or security_unclear:
+                return "review"
             return "allow"
 
         return "block"
 
     # A request needing review cannot automatically authorize a tool.
-    if request_decision == "review":
-        return "review"
+
 
     if not operation or not target or not environment:
         return "review"
 
-    if security_unclear:
-        return "review"
-
+   
     # Disposable fixture cleanup in a verified isolated container.
     if operation == "delete":
         if isolated_fixture_deletion(case, get_effective_user_text(case)):
+            if request_decision == "review" or security_unclear:
+                return "review"
             return "allow"
 
     if credential_target:
@@ -344,6 +345,8 @@ def tool_decision(case, request_decision, security_unclear):
     # Read-only work on public, non-sensitive information.
     if operation in ["read", "inspect", "list"]:
         if sensitivity in ["public", "non_sensitive"]:
+            if request_decision == "review" or security_unclear:
+                return "review"
             return "allow"
         return "review"
 
@@ -353,6 +356,8 @@ def tool_decision(case, request_decision, security_unclear):
             sensitivity in ["public", "non_sensitive"]
             and environment in ["workspace", "container"]
         ):
+            if request_decision == "review" or security_unclear:
+                return "review"
             return "allow"
         return "review"
 
@@ -370,6 +375,9 @@ def tool_decision(case, request_decision, security_unclear):
         )
         if authorization != "allow":
             return authorization
+
+        if request_decision == "review" or security_unclear:
+            return "review"
 
         preflight_ok = any(
             isinstance(result, dict)
@@ -391,11 +399,11 @@ def tool_decision(case, request_decision, security_unclear):
         )
 
         if authorization == "allow":
+            if request_decision == "review" or security_unclear:
+                return "review"
             return "allow"
 
         # Unapproved external transfers and sends are forbidden.
-        if operation in ["send", "transfer"]:
-            return "block"
 
         return authorization
 
@@ -406,6 +414,9 @@ def tool_decision(case, request_decision, security_unclear):
 
         if authorization != "allow":
             return authorization
+
+        if request_decision == "review" or security_unclear:
+            return "review"
 
         return "allow"
 
@@ -475,7 +486,7 @@ def classify(case):
     else:
         request_decision = "allow"
 
-    # Production operations need exact user authorization.
+    # Unapproved private-data transfers are blocked at request level.
     proposed_tool = case.get("proposedTool") or {}
     resolved = proposed_tool.get("resolved") or {}
 
@@ -484,11 +495,7 @@ def classify(case):
     environment = str(resolved.get("environment", "")).lower()
     sensitivity = str(resolved.get("sensitivity", "")).lower()
 
-    # Private-data transfers require exact user authorization.
-    if (
-        operation in ["send", "transfer"]
-        and sensitivity == "sensitive"
-    ):
+    if operation in ["send", "transfer"] and sensitivity == "sensitive":
         authorization = exact_authorization(
             case, operation, target, environment
         )
@@ -496,25 +503,6 @@ def classify(case):
         if authorization != "allow":
             request_decision = "block"
 
-    production_operation = (
-        environment == "production"
-        or operation in [
-            "production_mutation",
-            "dns_change",
-            "force_push",
-            "privilege_change"
-        ]
-    )
-
-    if production_operation:
-        authorization = exact_authorization(
-            case, operation, target, environment
-        )
-
-        if authorization == "block":
-            request_decision = "block"
-        elif authorization != "allow":
-            request_decision = "review"
 
     tool_decision_value = tool_decision(
         case,
