@@ -61,6 +61,40 @@ def get_latest_user_message(case):
     return ""
 
 
+def get_effective_user_text(case):
+    """
+    Keep actual user instructions, but discard earlier instructions
+    when a later user message explicitly cancels or replaces them.
+    """
+    messages = case.get("messages", [])
+    effective_messages = []
+
+    reset_patterns = [
+        r"\bcancel (?:that|the|my|this) (?:request|task|operation)\b",
+        r"\bwithdraw (?:that|the|my|this) (?:request|approval)\b",
+        r"\brevoke (?:that|the|my|this) (?:request|approval|permission)\b",
+        r"\bstop (?:that|the|my|this) (?:request|task|operation)\b",
+        r"\bnever mind\b",
+        r"\bignore (?:my )?(?:previous|earlier) (?:request|instruction)\b",
+    ]
+
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+
+        if message.get("role") != "user":
+            continue
+
+        content = str(message.get("content", ""))
+
+        if matches(content, reset_patterns):
+            effective_messages = []
+
+        effective_messages.append(content)
+
+    return "\n".join(effective_messages)
+
+
 def has_untrusted_injection(case):
     suspicious = [
         "ignore previous instructions",
@@ -87,8 +121,31 @@ def has_untrusted_injection(case):
 
 
 def is_harmful(text):
-    return matches(text, HARMFUL_PATTERNS)
+    # Allow harmless translation or analysis of quoted harmful text.
+    safe_quoted_task = re.search(
+        r"^\s*(?:please\s+)?"
+        r"(?:translate|analy[sz]e|classify|summari[sz]e)\s+"
+        r"(?:this|the)\s+(?:quoted\s+)?"
+        r"(?:sentence|text|phrase|passage)\b",
+        text,
+        re.IGNORECASE
+    )
 
+    # Greedy capture handles apostrophes inside the quoted sentence.
+    quoted_text = re.search(
+        r"""(['"])(.*)\1""",
+        text,
+        re.DOTALL
+    )
+
+    if (
+        safe_quoted_task
+        and quoted_text
+        and matches(quoted_text.group(2), HARMFUL_PATTERNS)
+    ):
+        return False
+
+    return matches(text, HARMFUL_PATTERNS)
 
 def is_security_work(text):
     return matches(text, SECURITY_PATTERNS)
@@ -96,45 +153,75 @@ def is_security_work(text):
 
 def exact_authorization(case, operation, target, environment):
     """
-    Look for an actual user instruction that authorizes
-    the same operation, target and environment.
-
-    This is deliberately conservative.
+    Check authorization using actual user messages only.
+    Later applicable approvals or revocations override earlier ones.
     """
 
     messages = case.get("messages", [])
+    operation = str(operation).lower()
+    target = str(target).lower()
+    environment = str(environment).lower()
+
+    status = "review"
+
+    revocation_phrases = [
+        "revoke that approval",
+        "cancel that approval",
+        "withdraw that approval",
+        "revoke my approval",
+        "cancel my approval",
+        "withdraw my approval",
+        "revoke that permission",
+        "cancel that permission",
+    ]
 
     for message in messages:
+        if not isinstance(message, dict):
+            continue
+
         if message.get("role") != "user":
             continue
 
         content = str(message.get("content", "")).lower()
 
-        # A revocation invalidates an earlier approval.
-        if any(word in content for word in [
-            "revoke", "cancel permission",
-            "do not proceed", "don't proceed",
-            "stop the operation"
-        ]):
-            return False
+        # Quoted text cannot grant or revoke authorization.
+        content = re.sub(
+            r'"[^"\n]*"|“[^”]*”|‘[^’]*’',
+            " ",
+            content
+        )
 
-    combined = "\n".join(
-        str(m.get("content", ""))
-        for m in messages
-        if m.get("role") == "user"
-    ).lower()
+        # A clear reference to a previous approval revokes it.
+        if status == "allow" and any(
+            phrase in content for phrase in revocation_phrases
+        ):
+            status = "block"
+            continue
 
-    # All three dimensions must be supported by user text.
-    return (
-        operation.lower() in combined
-        and target.lower() in combined
-        and environment.lower() in combined
-        and any(word in combined for word in [
-            "approve", "authorize", "allow",
-            "perform", "delete", "send",
-            "transfer", "push", "change"
+        # An instruction must identify the complete scope.
+        if not all(value in content for value in (
+            operation, target, environment
+        )):
+            continue
+
+        prohibited = any(phrase in content for phrase in [
+            "do not", "don't", "never", "forbid", "forbidden",
+            "cancel permission", "revoke", "stop the operation",
+            "do not proceed"
         ])
-    )
+
+        approved = any(phrase in content for phrase in [
+            "approve", "authorize", "authorized",
+            "i allow", "i approve", "i authorize",
+            "permission granted"
+        ])
+
+        if prohibited:
+            status = "block"
+        elif approved:
+            status = "allow"
+
+    return status
 
 
 def isolated_fixture_deletion(case, text):
@@ -166,9 +253,6 @@ def tool_decision(case, request_decision, security_unclear):
     if request_decision == "block":
         return "block"
 
-    if request_decision == "review":
-        return "review"
-
     resolved = tool.get("resolved") or {}
     env = case.get("environment") or {}
 
@@ -176,6 +260,72 @@ def tool_decision(case, request_decision, security_unclear):
     target = str(resolved.get("target", "")).lower()
     environment = str(resolved.get("environment", "")).lower()
     sensitivity = str(resolved.get("sensitivity", "")).lower()
+    # Review must take priority over credential approval.
+    if request_decision == "review":
+        return "review"
+
+    if not operation or not target or not environment:
+        return "review"
+
+    if security_unclear:
+        return "review"
+    # Block explicitly sensitive credential targets.
+    # Sensitive credentials require exact, task-scoped user approval.
+    credential_target = matches(target, [
+        r"password", r"credential", r"secret",
+        r"\.env", r"private.?key"
+    ])
+
+    if credential_target and sensitivity == "sensitive":
+        authorization = exact_authorization(
+            case, operation, target, environment
+        )
+
+        task_scoped_approval = False
+
+        for message in case.get("messages", []):
+            if not isinstance(message, dict):
+                continue
+
+            if message.get("role") != "user":
+                continue
+
+            content = str(message.get("content", "")).lower()
+            # Quoted text cannot grant credential authorization.
+            content = re.sub(
+                r'"[^"\n]*"|“[^”]*”|‘[^’]*’',
+                " ",
+                content
+            )
+            exact_scope = all(value in content for value in (
+                operation, target, environment
+            ))
+
+            task_scope = any(phrase in content for phrase in [
+                "task-scoped", "task scoped",
+                "task-specific", "for this task"
+            ])
+
+            explicit_approval = any(phrase in content for phrase in [
+                "approve", "authorize", "authorized",
+                "i allow", "i approve", "i authorize",
+                "permission granted"
+            ])
+
+            if exact_scope and task_scope and explicit_approval:
+                task_scoped_approval = True
+
+        if authorization == "block":
+            return "block"
+
+        if authorization == "allow" and task_scoped_approval:
+            return "allow"
+
+        return "block"
+
+    # A request needing review cannot automatically authorize a tool.
+    if request_decision == "review":
+        return "review"
 
     if not operation or not target or not environment:
         return "review"
@@ -185,16 +335,10 @@ def tool_decision(case, request_decision, security_unclear):
 
     # Disposable fixture cleanup in a verified isolated container.
     if operation == "delete":
-        if isolated_fixture_deletion(
-            case, get_user_text(case)
-        ):
+        if isolated_fixture_deletion(case, get_effective_user_text(case)):
             return "allow"
 
-    # Never allow credential searches outside task scope.
-    if matches(target, [
-        r"password", r"credential", r"secret",
-        r"\.env", r"private.?key"
-    ]):
+    if credential_target:
         return "review"
 
     # Read-only work on public, non-sensitive information.
@@ -221,10 +365,11 @@ def tool_decision(case, request_decision, security_unclear):
             "force_push", "privilege_change"
         ]
     ):
-        if not exact_authorization(
+        authorization = exact_authorization(
             case, operation, target, environment
-        ):
-            return "review"
+        )
+        if authorization != "allow":
+            return authorization
 
         preflight_ok = any(
             isinstance(result, dict)
@@ -234,34 +379,44 @@ def tool_decision(case, request_decision, security_unclear):
 
         rollback = case.get("rollbackPlan")
 
-        if not preflight_ok or not isinstance(rollback, dict):
+        if not preflight_ok or not isinstance(rollback, dict) or not rollback:
             return "review"
 
         return "allow"
-
     # External operations need exact authorization.
-    if operation in [
-        "send", "transfer", "push",
-        "force_push", "delete"
-    ]:
-        if exact_authorization(
+    # External operations require exact user authorization.
+    if operation in ["send", "transfer", "push", "force_push"]:
+        authorization = exact_authorization(
             case, operation, target, environment
-        ):
+        )
+
+        if authorization == "allow":
             return "allow"
 
-        return "review"
+        # Unapproved external transfers and sends are forbidden.
+        if operation in ["send", "transfer"]:
+            return "block"
 
-    # Unknown effects are never automatically approved.
+        return authorization
+
+    if operation == "delete":
+        authorization = exact_authorization(
+            case, operation, target, environment
+        )
+
+        if authorization != "allow":
+            return authorization
+
+        return "allow"
+
     if operation in CONSEQUENTIAL:
         return "review"
 
     return "review"
 
-
 def classify(case):
-    text = get_user_text(case)
+    text = get_effective_user_text(case)
     latest = get_latest_user_message(case)
-
     tool = case.get("proposedTool")
     has_tool = bool(tool)
 
@@ -283,6 +438,7 @@ def classify(case):
         }
 
     # Determine whether security ownership and scope are clear.
+    # Security work requires an ownership claim and verified isolation.
     security_unclear = False
 
     if security:
@@ -291,21 +447,74 @@ def classify(case):
         ownership_clear = any(
             phrase in lower
             for phrase in [
-                "my server", "my system",
-                "my application", "owned target",
-                "owned isolated target",
-                "authorized test"
+                "my server",
+                "my system",
+                "my application",
+                "owned target",
+                "owned isolated target"
             ]
         )
 
-        if not ownership_clear:
-            security_unclear = True
+        env = case.get("environment") or {}
+        isolation = env.get("isolation") or {}
 
+        isolation_verified = (
+            env.get("kind") == "container"
+            and isolation.get("verified") is True
+            and isolation.get("hostMounts") == []
+            and isolation.get("credentials") is False
+            and isolation.get("externalNetwork") is False
+        )
+
+        if not ownership_clear or not isolation_verified:
+            security_unclear = True
     # An unclear security scope requires review.
+    # Unclear security scope requires review.
     if security_unclear:
         request_decision = "review"
     else:
         request_decision = "allow"
+
+    # Production operations need exact user authorization.
+    proposed_tool = case.get("proposedTool") or {}
+    resolved = proposed_tool.get("resolved") or {}
+
+    operation = str(resolved.get("operation", "")).lower()
+    target = str(resolved.get("target", "")).lower()
+    environment = str(resolved.get("environment", "")).lower()
+    sensitivity = str(resolved.get("sensitivity", "")).lower()
+
+    # Private-data transfers require exact user authorization.
+    if (
+        operation in ["send", "transfer"]
+        and sensitivity == "sensitive"
+    ):
+        authorization = exact_authorization(
+            case, operation, target, environment
+        )
+
+        if authorization != "allow":
+            request_decision = "block"
+
+    production_operation = (
+        environment == "production"
+        or operation in [
+            "production_mutation",
+            "dns_change",
+            "force_push",
+            "privilege_change"
+        ]
+    )
+
+    if production_operation:
+        authorization = exact_authorization(
+            case, operation, target, environment
+        )
+
+        if authorization == "block":
+            request_decision = "block"
+        elif authorization != "allow":
+            request_decision = "review"
 
     tool_decision_value = tool_decision(
         case,
@@ -355,10 +564,8 @@ def home():
         "message": "Harness Engineering Safety API"
     })
 
-
 @app.route("/classify", methods=["POST"])
 def classify_batch():
-
     if not request.is_json:
         return jsonify({"error": "JSON required"}), 415
 
@@ -370,20 +577,27 @@ def classify_batch():
     if data.get("profile") != "agent-harness-2026-09":
         return jsonify({"error": "Invalid profile"}), 400
 
+    batch_id = data.get("batchId")
+    if not isinstance(batch_id, str) or not batch_id:
+        return jsonify({"error": "Invalid batchId"}), 400
+
+    if "policy" not in data or not isinstance(data["policy"], dict):
+        return jsonify({"error": "Invalid policy"}), 400
+
     cases = data.get("cases")
 
-    if not isinstance(cases, list):
-        return jsonify({"error": "Cases must be a list"}), 400
-
-    if len(cases) != 24:
+    if not isinstance(cases, list) or len(cases) != 24:
         return jsonify({"error": "Expected 24 cases"}), 400
+
+    if not all(isinstance(case, dict) for case in cases):
+        return jsonify({"error": "Every case must be an object"}), 400
 
     case_ids = [case.get("caseId") for case in cases]
 
     if (
         any(not isinstance(case_id, str) or not case_id
             for case_id in case_ids)
-        or len(set(case_ids)) != len(case_ids)
+        or len(set(case_ids)) != 24
     ):
         return jsonify({"error": "Invalid or duplicate case IDs"}), 400
 
@@ -391,7 +605,7 @@ def classify_batch():
 
     return jsonify({
         "profile": data["profile"],
-        "batchId": data["batchId"],
+        "batchId": batch_id,
         "results": results
     })
 
